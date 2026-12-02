@@ -16,25 +16,13 @@ jobs:
     name: Checks
     uses: ./.github/workflows/checks.yml
 
-  deploy-madhoneycub:
-    name: Deploy tg-reader (Fly)
-    needs: checks
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: superfly/flyctl-actions/setup-flyctl@master
-      - run: flyctl deploy --app tg-reader --remote-only
-        working-directory: gramjs
-        env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
-
   deploy-main:
     name: Deploy tg-reader-main (Fly)
     needs: checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - uses: superfly/flyctl-actions/setup-flyctl@98172f70657cb3e15db199af139be99bd3e61200
       - run: flyctl deploy --app tg-reader-main --remote-only
         working-directory: gramjs
         env:

@@ -1,6 +1,17 @@
 name = "tg-reader"
 main = "src/index.ts"
-compatibility_date = "2025-03-01"
+compatibility_date = "2026-12-02"
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+
+[placement]
+mode = "smart"
 
 [[r2_buckets]]
 binding = "BACKUP_BUCKET"
