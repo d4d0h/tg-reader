@@ -5,5 +5,5 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "include": ["src/listener.ts"]
+  "include": ["src/listener.ts", "src/gap-fill.ts"]
 }
