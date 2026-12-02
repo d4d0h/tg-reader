@@ -18,6 +18,7 @@ import { StringSession } from 'telegram/sessions';
 import { Api } from 'telegram';
 import type { Message } from './types';
 import { requireEnv, sleep, resolveSenderId, resolveMediaType, resolveMessageType } from './utils';
+import { extractPeerChatId, findTopMessageDate, shouldSkipDialog } from './gap-fill-helpers';
 
 // ---------------------------------------------------------------------------
 // Environment
@@ -37,6 +38,7 @@ if (isNaN(API_ID)) throw new Error('API_ID must be a valid integer');
 // Operator-supplied only — a hardcoded default would silently skip the start
 // of someone else's archive (issue #106 hygiene).
 const GAP_START_TS = parseInt(requireEnv('GAP_START_TS'), 10);
+if (isNaN(GAP_START_TS)) throw new Error('GAP_START_TS must be a valid integer');
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -93,6 +95,7 @@ interface DialogInfo {
   tg_chat_id: string;
   chat_name: string | null;
   inputPeer: Api.TypeInputPeer;
+  topMessageDate?: number;
 }
 
 async function fillDialogGap(
@@ -282,38 +285,35 @@ async function main(): Promise<void> {
     for (const dlg of result.dialogs) {
       if (!(dlg instanceof Api.Dialog)) continue;
       const peer = dlg.peer;
-      let tg_chat_id: string;
-      let chat_name: string | null = null;
+      const tg_chat_id = extractPeerChatId(peer);
+      if (!tg_chat_id) continue;
 
+      let chat_name: string | null = null;
       if (peer instanceof Api.PeerUser) {
-        tg_chat_id = String(peer.userId);
         const u = result.users.find((u): u is Api.User => u instanceof Api.User && u.id.equals(peer.userId));
         if (u) chat_name = [u.firstName, u.lastName].filter(Boolean).join(' ') || null;
       } else if (peer instanceof Api.PeerChat) {
-        tg_chat_id = String(peer.chatId);
         const c = result.chats.find(c => 'id' in c && (c as { id: typeof peer.chatId }).id.equals(peer.chatId));
         if (c && 'title' in c) chat_name = (c as { title: string }).title;
       } else if (peer instanceof Api.PeerChannel) {
-        tg_chat_id = String(peer.channelId);
         const c = result.chats.find(
           (c): c is Api.Channel => c instanceof Api.Channel && c.id.equals(peer.channelId),
         );
         if (c) chat_name = c.title;
-      } else {
-        continue;
       }
 
-      dialogs.push({ tg_chat_id, chat_name, inputPeer: resolveInputPeer(peer, result) });
+      const topMessageDate = findTopMessageDate(result.messages, peer, dlg.topMessage);
+      dialogs.push({ tg_chat_id, chat_name, inputPeer: resolveInputPeer(peer, result), topMessageDate });
     }
 
     if (result instanceof Api.messages.Dialogs || result.dialogs.length < 100) break;
 
     const lastDlg = result.dialogs[result.dialogs.length - 1];
     if (lastDlg instanceof Api.Dialog) {
-      const lastMsg = result.messages.find((m: Api.TypeMessage) => m.id === lastDlg.topMessage);
-      if (lastMsg && 'date' in lastMsg) {
-        offsetDate = (lastMsg as { date: number }).date;
-        offsetId = lastMsg.id;
+      const lastMsgDate = findTopMessageDate(result.messages, lastDlg.peer, lastDlg.topMessage);
+      if (lastMsgDate !== undefined) {
+        offsetDate = lastMsgDate;
+        offsetId = lastDlg.topMessage;
         offsetPeer = resolveInputPeer(lastDlg.peer, result);
       } else break;
     } else break;
@@ -321,12 +321,16 @@ async function main(): Promise<void> {
     await sleep(Math.random() * 2500 + 1500);
   }
 
-  console.log(`[gap-fill] found ${dialogs.length} dialogs across ${page} pages`);
+  const activeDialogs = dialogs.filter(d => !shouldSkipDialog(d.topMessageDate, GAP_START_TS));
+  const skippedCount = dialogs.length - activeDialogs.length;
+  console.log(
+    `[gap-fill] found ${dialogs.length} dialogs across ${page} pages — ${activeDialogs.length} active since ${GAP_START_TS}, ${skippedCount} skipped`,
+  );
 
-  // Fill gap for each dialog
-  for (let i = 0; i < dialogs.length; i++) {
-    await fillDialogGap(client, dialogs[i], i, dialogs.length, ACCOUNT_ID);
-    if (i < dialogs.length - 1) {
+  // Fill gap for each active dialog
+  for (let i = 0; i < activeDialogs.length; i++) {
+    await fillDialogGap(client, activeDialogs[i], i, activeDialogs.length, ACCOUNT_ID);
+    if (i < activeDialogs.length - 1) {
       await sleep(Math.random() * 2500 + 1500);
     }
   }
