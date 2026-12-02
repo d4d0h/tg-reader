@@ -26,7 +26,15 @@ const scopedCtx: TokenContext = {
 };
 
 describe('master-only MCP tools (#99, #100)', () => {
-  it.each(['address_book', 'contacts', 'stats', 'outbox_status'])(
+  it.each([
+    'address_book',
+    'contacts',
+    'stats',
+    'outbox_status',
+    'get_insights',
+    'generate_insight',
+    'upsert_insight',
+  ])(
     'a scoped agent token is denied %s at dispatch entry',
     async (name) => {
       const result = (await dispatchMcpTool(name, {}, env, 'primary', scopedCtx)) as {
@@ -45,8 +53,18 @@ describe('master-only MCP tools (#99, #100)', () => {
 });
 
 describe('MASTER_ONLY_TOOLS advertisement', () => {
-  it('covers the unscoped read tools and the management tools', () => {
-    for (const name of ['address_book', 'contacts', 'stats', 'outbox_status', 'create_token', 'create_role']) {
+  it('covers the unscoped read, insight, and management tools', () => {
+    for (const name of [
+      'address_book',
+      'contacts',
+      'stats',
+      'outbox_status',
+      'get_insights',
+      'generate_insight',
+      'upsert_insight',
+      'create_token',
+      'create_role',
+    ]) {
       expect(MASTER_ONLY_TOOLS.has(name)).toBe(true);
     }
   });
@@ -57,6 +75,9 @@ describe('MASTER_ONLY_TOOLS advertisement', () => {
     const advertisedMasterOnly = MCP_TOOL_DEFINITIONS.filter(t => MASTER_ONLY_TOOLS.has(t.name));
     expect(advertisedMasterOnly.map(t => t.name)).toContain('address_book');
     expect(advertisedMasterOnly.map(t => t.name)).toContain('stats');
+    expect(advertisedMasterOnly.map(t => t.name)).toContain('get_insights');
+    expect(advertisedMasterOnly.map(t => t.name)).toContain('generate_insight');
+    expect(advertisedMasterOnly.map(t => t.name)).toContain('upsert_insight');
   });
 
   it('does not advertise the deprecated contacts alias at all', () => {

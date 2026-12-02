@@ -50,6 +50,7 @@ export async function authenticateMcp(
   env: Env,
   tokenOverride: string | null,
   accountId: string,
+  waitUntil?: (p: Promise<unknown>) => void,
 ): Promise<{ ctx: TokenContext } | { error: Response }> {
   // Prefer Authorization: Bearer header; fall back to ?token= query param
   const authHeader = request.headers.get('Authorization');
@@ -93,17 +94,22 @@ export async function authenticateMcp(
   if (rows.length === 0) return { error: json({ ok: false, error: 'Unauthorized' }, 401) };
   const row = rows[0];
 
-  // Check expiry
-  if (row.expires_at !== null && typeof row.expires_at === 'number' && row.expires_at <= now) {
-    return { error: json({ ok: false, error: 'Token expired' }, 401) };
+  // Check expiry — Neon parses BIGINT columns as strings, so coerce with Number()
+  // and fail closed if a non-null value isn't finite.
+  if (row.expires_at != null) {
+    const expiresAt = Number(row.expires_at);
+    if (!Number.isFinite(expiresAt) || expiresAt <= now) {
+      return { error: json({ ok: false, error: 'Token expired' }, 401) };
+    }
   }
 
-  // Update last_used_at at most once per day — fire-and-forget, non-blocking
+  // Update last_used_at at most once per day — non-blocking, registered via waitUntil
   const todayStart = now - (now % 86400);
-  sql(
+  const touchPromise = sql(
     `UPDATE agent_tokens SET last_used_at = $1 WHERE id = $2 AND (last_used_at IS NULL OR last_used_at < $3)`,
     [now, row.id, todayStart],
   ).catch(() => { /* non-fatal */ });
+  waitUntil?.(touchPromise);
 
   const role: RoleRow = {
     id: row.role_id as bigint,

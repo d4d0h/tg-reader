@@ -2,8 +2,18 @@ import type { NeonQueryFunction } from '@neondatabase/serverless';
 import type { Env, Message, OutboxItem, OutboxRecipient, RoleRow, TokenContext } from './types';
 import { MCP_TOOL_DEFINITIONS } from './mcp-tools';
 import { json, getSql, toISO, hashToken, parseJsonColumn, buildReadScopeClause, encodeCursor, decodeCursor, dedupeByLast } from './helpers';
-import { authenticate, authenticateMcp } from './auth';
+import { authenticate, authenticateMcp, timingSafeTokenEqual } from './auth';
 import { applyMigrations } from './migrations';
+
+// Worker bindings/secrets that observer-job model_config.api_key_ref must never reference.
+const RESERVED_ENV_KEYS = new Set([
+  'INGEST_TOKEN',
+  'MASTER_TOKEN',
+  'DATABASE_URL',
+  'ADMIN_MIGRATE_TOKEN',
+  'BACKUP_BUCKET',
+  'AI',
+]);
 
 
 // Check write permission for a scoped agent. Returns a permission_denied object on failure,
@@ -102,7 +112,7 @@ function checkWritePermission(
 
 // Shared by send / edit_message / delete_message / forward_message MCP tools.
 // Looks up chat_type + label for the target chat, calls checkWritePermission,
-// and fires a fire-and-forget audit_log INSERT on success.
+// and registers a non-blocking audit_log INSERT via ctx.waitUntil on success.
 // Returns a permission-denied error object, or null if the write is allowed.
 async function checkAndAuditWrite(
   action: 'send' | 'edit' | 'delete' | 'forward',
@@ -111,6 +121,7 @@ async function checkAndAuditWrite(
   ctx: TokenContext,
   accountId: string,
   env: Env,
+  waitUntil?: (p: Promise<unknown>) => void,
 ): Promise<{ error: string; message: string; action: string; target_chat_type: string | null } | null> {
   if (!ctx.role) return null; // MASTER_TOKEN — bypass
   const sql = getSql(env);
@@ -127,11 +138,12 @@ async function checkAndAuditWrite(
   if (permErr) return permErr;
   if (ctx.token_id !== null) {
     const now = Math.floor(Date.now() / 1000);
-    sql(
+    const auditPromise = sql(
       `INSERT INTO audit_log (token_id, account_id, action, target_chat_id, detail, created_at)
        VALUES ($1, $2, $3, $4, $5, $6)`,
       [ctx.token_id, accountId, action, chatId, JSON.stringify(detail), now],
     ).catch(() => { /* non-fatal */ });
+    waitUntil?.(auditPromise);
   }
   return null;
 }
@@ -1849,6 +1861,7 @@ export async function dispatchMcpTool(
   env: Env,
   accountId: string,
   ctx: TokenContext,
+  waitUntil?: (p: Promise<unknown>) => void,
 ): Promise<unknown> {
   const baseUrl = 'https://internal';
 
@@ -2192,14 +2205,14 @@ export async function dispatchMcpTool(
     if (name === 'send') {
       const targetChatId = typeof args.tg_chat_id === 'string' ? args.tg_chat_id : null;
       if (targetChatId) {
-        const permErr = await checkAndAuditWrite('send', targetChatId, { queued: true }, ctx, accountId, env);
+        const permErr = await checkAndAuditWrite('send', targetChatId, { queued: true }, ctx, accountId, env, waitUntil);
         if (permErr) return permErr;
       } else if (Array.isArray(args.recipients) && ctx.role !== null) {
         // Mass send: check write permission for each recipient individually
         for (const r of args.recipients as Array<Record<string, unknown>>) {
           const recipChatId = typeof r.tg_chat_id === 'string' ? r.tg_chat_id : null;
           if (recipChatId) {
-            const permErr = await checkAndAuditWrite('send', recipChatId, { queued: true }, ctx, accountId, env);
+            const permErr = await checkAndAuditWrite('send', recipChatId, { queued: true }, ctx, accountId, env, waitUntil);
             if (permErr) return permErr;
           }
         }
@@ -2237,7 +2250,7 @@ export async function dispatchMcpTool(
         return { error: 'permission_denied', message: 'tg_chat_id is required for edit_message.' };
       }
       if (targetChatId) {
-        const permErr = await checkAndAuditWrite('edit', targetChatId, { msg_id: args.tg_message_id }, ctx, accountId, env);
+        const permErr = await checkAndAuditWrite('edit', targetChatId, { msg_id: args.tg_message_id }, ctx, accountId, env, waitUntil);
         if (permErr) return permErr;
       }
     }
@@ -2259,7 +2272,7 @@ export async function dispatchMcpTool(
         return { error: 'permission_denied', message: 'tg_chat_id is required for delete_message.' };
       }
       if (targetChatId) {
-        const permErr = await checkAndAuditWrite('delete', targetChatId, { msg_id: args.tg_message_id }, ctx, accountId, env);
+        const permErr = await checkAndAuditWrite('delete', targetChatId, { msg_id: args.tg_message_id }, ctx, accountId, env, waitUntil);
         if (permErr) return permErr;
       }
     }
@@ -2302,7 +2315,7 @@ export async function dispatchMcpTool(
       }
       const targetChatId = typeof args.to_chat_id === 'string' ? args.to_chat_id : null;
       if (targetChatId) {
-        const permErr = await checkAndAuditWrite('forward', targetChatId, { from_chat: args.tg_chat_id, msg_id: args.tg_message_id }, ctx, accountId, env);
+        const permErr = await checkAndAuditWrite('forward', targetChatId, { from_chat: args.tg_chat_id, msg_id: args.tg_message_id }, ctx, accountId, env, waitUntil);
         if (permErr) return permErr;
       }
     }
@@ -2607,7 +2620,7 @@ export async function dispatchMcpTool(
       if (typeof mc.model !== 'string' || !mc.model) throw new Error('model_config.model is required');
       if (mc.provider !== 'cloudflare-ai') {
         if (typeof mc.api_key_ref !== 'string' || !mc.api_key_ref) throw new Error('model_config.api_key_ref is required (omit only for cloudflare-ai provider)');
-        if (['INGEST_TOKEN', 'MASTER_TOKEN'].includes(mc.api_key_ref as string)) throw new Error('model_config.api_key_ref cannot reference internal Worker secrets');
+        if (RESERVED_ENV_KEYS.has(mc.api_key_ref)) throw new Error('model_config.api_key_ref cannot reference internal Worker secrets or bindings');
       }
 
       const modelConfigStr = JSON.stringify(args.model_config);
@@ -2711,7 +2724,7 @@ export async function dispatchMcpTool(
         if (typeof umc.model !== 'string' || !umc.model) throw new Error('model_config.model is required');
         if (umc.provider !== 'cloudflare-ai') {
           if (typeof umc.api_key_ref !== 'string' || !umc.api_key_ref) throw new Error('model_config.api_key_ref is required (omit only for cloudflare-ai provider)');
-          if (['INGEST_TOKEN', 'MASTER_TOKEN'].includes(umc.api_key_ref as string)) throw new Error('model_config.api_key_ref cannot reference internal Worker secrets');
+          if (RESERVED_ENV_KEYS.has(umc.api_key_ref)) throw new Error('model_config.api_key_ref cannot reference internal Worker secrets or bindings');
         }
         updates.push(`model_config = $${n}`); binds.push(JSON.stringify(args.model_config)); n++;
       }
@@ -2831,6 +2844,7 @@ async function handleMcpMessage(
   env: Env,
   accountId: string,
   ctx: TokenContext,
+  waitUntil?: (p: Promise<unknown>) => void,
 ): Promise<object | null> { // null = notification — caller must not send a response
   const { jsonrpc, id, method, params } = msg as {
     jsonrpc: string;
@@ -2935,7 +2949,7 @@ IMPORTANT: The archive is complete — never say data is unavailable. Try broade
     }
 
     try {
-      const data = await dispatchMcpTool(toolName, toolArgs, env, accountId, ctx);
+      const data = await dispatchMcpTool(toolName, toolArgs, env, accountId, ctx, waitUntil);
       return {
         jsonrpc: '2.0',
         id,
@@ -2952,7 +2966,13 @@ IMPORTANT: The archive is complete — never say data is unavailable. Try broade
   return mcpError(id ?? null, -32601, 'Method not found');
 }
 
-async function handleMcp(request: Request, env: Env, accountId: string, ctx: TokenContext): Promise<Response> {
+async function handleMcp(
+  request: Request,
+  env: Env,
+  accountId: string,
+  ctx: TokenContext,
+  waitUntil?: (p: Promise<unknown>) => void,
+): Promise<Response> {
   let body: unknown;
   try {
     body = await request.json();
@@ -2966,7 +2986,7 @@ async function handleMcp(request: Request, env: Env, accountId: string, ctx: Tok
       return mcpJson(mcpError(null, -32600, 'Invalid Request: empty batch'), 400);
     }
     const all = await Promise.all(
-      body.map((msg) => handleMcpMessage(msg as Record<string, unknown>, env, accountId, ctx)),
+      body.map((msg) => handleMcpMessage(msg as Record<string, unknown>, env, accountId, ctx, waitUntil)),
     );
     // W-10: omit null entries (notifications) from batch response per JSON-RPC 2.0
     const responses = all.filter((r): r is object => r !== null);
@@ -2976,7 +2996,7 @@ async function handleMcp(request: Request, env: Env, accountId: string, ctx: Tok
 
   // Single message
   if (typeof body === 'object' && body !== null) {
-    const response = await handleMcpMessage(body as Record<string, unknown>, env, accountId, ctx);
+    const response = await handleMcpMessage(body as Record<string, unknown>, env, accountId, ctx, waitUntil);
     // W-10: notification — no response body
     if (response === null) return new Response(null, { status: 204, headers: CORS_HEADERS });
     return mcpJson(response);
@@ -3039,27 +3059,6 @@ async function route(request: Request, env: Env, accountId: string): Promise<Res
 
   if (method === 'GET' && pathname === '/config') {
     return handleGetConfig(request, env, accountId);
-  }
-
-  // W3 (#110): run schema migrations with the Worker's own DATABASE_URL.
-  // Gated by a dedicated secret — unset disables the endpoint entirely.
-  // Runs BEFORE the normal auth (it must work even when a migration is a
-  // prerequisite for the auth tables), but its token is separate from every
-  // other credential.
-  if (method === 'POST' && pathname === '/admin/migrate') {
-    const token = request.headers.get('x-admin-token');
-    if (!env.ADMIN_MIGRATE_TOKEN || !token || token !== env.ADMIN_MIGRATE_TOKEN) {
-      return json({ ok: false, error: 'Unauthorized' }, 401);
-    }
-    try {
-      const sql = getSql(env);
-      const log = await applyMigrations((text: string, params?: unknown[]) => sql(text, (params ?? []) as never[]));
-      console.log('[admin/migrate]', log.join(' | '));
-      return json({ ok: true, log });
-    } catch (err) {
-      console.error('[admin/migrate] failed:', err);
-      return json({ ok: false, error: 'migration failed', detail: err instanceof Error ? err.message : String(err) }, 500);
-    }
   }
 
   if (method === 'POST' && pathname === '/config') {
@@ -3199,7 +3198,7 @@ async function route(request: Request, env: Env, accountId: string): Promise<Res
     if (typeof mc.provider !== 'string' || !mc.provider) return json({ ok: false, error: 'model_config.provider is required' }, 400);
     if (typeof mc.model !== 'string' || !mc.model) return json({ ok: false, error: 'model_config.model is required' }, 400);
     if (typeof mc.api_key_ref !== 'string' || !mc.api_key_ref) return json({ ok: false, error: 'model_config.api_key_ref is required' }, 400);
-    if (['INGEST_TOKEN', 'MASTER_TOKEN'].includes(mc.api_key_ref as string)) return json({ ok: false, error: 'api_key_ref cannot reference internal tokens' }, 400);
+    if (RESERVED_ENV_KEYS.has(mc.api_key_ref)) return json({ ok: false, error: 'api_key_ref cannot reference internal Worker secrets or bindings' }, 400);
 
     const jobName = b.name.trim();
     const sql = getSql(env);
@@ -3418,12 +3417,13 @@ function isValidAccountId(id: string): boolean {
   return /^[\w-]{1,64}$/.test(id);
 }
 
-async function fetch(request: Request, env: Env): Promise<Response> {
+async function fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   // OPTIONS preflight must bypass auth — claude.ai makes cross-origin requests
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
 
+  const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
   const url = new URL(request.url);
 
   // W3 (#110): POST /admin/migrate runs BEFORE every other check — a schema
@@ -3431,7 +3431,7 @@ async function fetch(request: Request, env: Env): Promise<Response> {
   // its own ADMIN_MIGRATE_TOKEN secret (unset = endpoint disabled).
   if (request.method === 'POST' && url.pathname === '/admin/migrate') {
     const token = request.headers.get('x-admin-token');
-    if (!env.ADMIN_MIGRATE_TOKEN || !token || token !== env.ADMIN_MIGRATE_TOKEN) {
+    if (!env.ADMIN_MIGRATE_TOKEN || !token || !(await timingSafeTokenEqual(token, env.ADMIN_MIGRATE_TOKEN))) {
       return json({ ok: false, error: 'Unauthorized' }, 401);
     }
     try {
@@ -3450,7 +3450,7 @@ async function fetch(request: Request, env: Env): Promise<Response> {
   // the empty bucket invisible. Same admin token as /admin/migrate.
   if (request.method === 'POST' && url.pathname === '/admin/backup') {
     const token = request.headers.get('x-admin-token');
-    if (!env.ADMIN_MIGRATE_TOKEN || !token || token !== env.ADMIN_MIGRATE_TOKEN) {
+    if (!env.ADMIN_MIGRATE_TOKEN || !token || !(await timingSafeTokenEqual(token, env.ADMIN_MIGRATE_TOKEN))) {
       return json({ ok: false, error: 'Unauthorized' }, 401);
     }
     try {
@@ -3489,7 +3489,7 @@ async function fetch(request: Request, env: Env): Promise<Response> {
 
   if (isMcp) {
     // MCP endpoint: supports MASTER_TOKEN (full access) and scoped agent tokens (RBAC)
-    const authResult = await authenticateMcp(request, env, tokenOverride, accountId);
+    const authResult = await authenticateMcp(request, env, tokenOverride, accountId, waitUntil);
     if ('error' in authResult) {
       // W-15: add CORS headers to auth errors on /mcp so browser callers see a readable 401
       const errRes = authResult.error;
@@ -3498,7 +3498,7 @@ async function fetch(request: Request, env: Env): Promise<Response> {
         headers: { ...Object.fromEntries(errRes.headers.entries()), ...CORS_HEADERS },
       });
     }
-    return handleMcp(request, env, accountId, authResult.ctx);
+    return handleMcp(request, env, accountId, authResult.ctx, waitUntil);
   }
 
   // Non-MCP endpoints: INGEST_TOKEN only
@@ -3581,7 +3581,8 @@ async function runBackup(env: Env, rethrow = false): Promise<{ ok: boolean; erro
 
   try {
     for await (const line of streamMessages(sql)) {
-      const bytes = encoder.encode(line + '\n');
+      // streamMessages() already appends '\n' per NDJSON record.
+      const bytes = encoder.encode(line);
       await appendBytes(bytes);
       rowCount++;
     }
@@ -3590,17 +3591,23 @@ async function runBackup(env: Env, rethrow = false): Promise<{ ok: boolean; erro
     if (!state.upload) {
       // Nothing written at all (empty archive): skip.
       console.log(`[backup] no rows to back up — key=${key} skipped`);
-    } else if (bufferedBytes > 0) {
-      // Can't happen after flushPart, kept for clarity.
-      await flushPart();
-    } else if (parts.length === 1) {
-      // Single full buffer: a plain put() on the already-uploaded part is not
-      // possible (it went up as a part), so complete the one-part upload.
-      await state.upload.complete(parts);
-      console.log(`[backup] uploaded key=${key} rows=${rowCount} (1 part)`);
     } else {
       await state.upload.complete(parts);
+      state.upload = null; // upload is finalized; do not abort if post-upload pruning throws
       console.log(`[backup] uploaded key=${key} rows=${rowCount} parts=${parts.length}`);
+    }
+
+    // 30-day R2 backup object expiry is enforced by the tg-reader-backup
+    // bucket lifecycle rule ("Expire daily backups after 30 days", prefix "backup-").
+    // Prune old audit_log rows per configured retention policy.
+    const now = Math.floor(Date.now() / 1000);
+    const retentionRows = await sql(
+      `SELECT value FROM global_config WHERE account_id = 'global' AND key = 'audit_log_retention_days'`,
+    ) as Array<{ value: string }>;
+    const days = parseInt(retentionRows[0]?.value ?? '90', 10);
+    if (days > 0) {
+      await sql(`DELETE FROM audit_log WHERE created_at < $1`, [now - days * 86400]);
+      console.log(`[backup] pruned audit_log older than ${days} days`);
     }
   } catch (err) {
     if (state.upload) await state.upload.abort().catch(() => {});
@@ -3914,7 +3921,13 @@ async function callModel(
   }
 
   const apiKeyRef = typeof modelConfig.api_key_ref === 'string' ? modelConfig.api_key_ref : null;
-  const apiKey = apiKeyRef ? ((env as unknown as Record<string, string>)[apiKeyRef] ?? '') : '';
+  if (apiKeyRef && RESERVED_ENV_KEYS.has(apiKeyRef)) {
+    throw new Error(`api_key_ref "${apiKeyRef}" cannot reference internal Worker secrets or bindings`);
+  }
+  const rawApiKey = apiKeyRef && Object.hasOwn(env, apiKeyRef)
+    ? (env as unknown as Record<string, unknown>)[apiKeyRef]
+    : undefined;
+  const apiKey = typeof rawApiKey === 'string' ? rawApiKey : '';
   if (!apiKey) throw new Error(`api_key_ref "${apiKeyRef ?? '(none)'}" is not set in Worker environment`);
 
   if (provider === 'anthropic') {
@@ -4006,10 +4019,16 @@ export const MASTER_ONLY_TOOLS = new Set([
   'create_token', 'list_tokens', 'revoke_token',
   'create_job', 'list_jobs', 'toggle_job', 'delete_job', 'update_job',
   'address_book', 'contacts', 'stats', 'outbox_status',
+  'get_insights', 'generate_insight', 'upsert_insight',
 ]);
 const JOB_TOOL_DEFINITIONS = MCP_TOOL_DEFINITIONS.filter(t => !MASTER_ONLY_TOOLS.has(t.name));
 
-async function runAgentLoop(job: JobRow, context: string, env: Env): Promise<void> {
+async function runAgentLoop(
+  job: JobRow,
+  context: string,
+  env: Env,
+  waitUntil?: (p: Promise<unknown>) => void,
+): Promise<void> {
   const ctx: TokenContext = { token_id: job.token_id, role: job.role };
   const messages: AgentMessage[] = [{ role: 'user', content: context }];
   let modelConfig: Record<string, unknown> = {};
@@ -4049,7 +4068,7 @@ async function runAgentLoop(job: JobRow, context: string, env: Env): Promise<voi
     for (const tc of response.tool_calls) {
       let result: unknown;
       try {
-        result = await dispatchMcpTool(tc.name, tc.args, env, job.account_id, ctx);
+        result = await dispatchMcpTool(tc.name, tc.args, env, job.account_id, ctx, waitUntil);
       } catch (err) {
         result = { error: err instanceof Error ? err.message : 'Tool execution failed' };
       }
@@ -4058,7 +4077,7 @@ async function runAgentLoop(job: JobRow, context: string, env: Env): Promise<voi
   }
 }
 
-async function runJobs(env: Env): Promise<void> {
+async function runJobs(env: Env, waitUntil?: (p: Promise<unknown>) => void): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
   let dueJobs: JobRow[];
   try {
@@ -4071,7 +4090,7 @@ async function runJobs(env: Env): Promise<void> {
   for (const job of dueJobs) {
     try {
       const context = await buildContext(job, env);
-      await runAgentLoop(job, context, env);
+      await runAgentLoop(job, context, env, waitUntil);
     } catch (err) {
       console.error(`[jobs] job "${job.name}" failed:`, err);
       // Continue — one failure must not block others
@@ -4094,11 +4113,11 @@ async function scheduled(
   ctx: ExecutionContext,
 ): Promise<void> {
   if (event.cron === CRON_DAILY_BACKUP) {
-    await runBackup(env);
+    await runBackup(env, true);
   } else if (event.cron === CRON_MONTHLY_STORAGE_CHK) {
     await runStorageCheck(env);
   } else if (event.cron === CRON_JOB_RUNNER) {
-    ctx.waitUntil(runJobs(env));
+    ctx.waitUntil(runJobs(env, (p) => ctx.waitUntil(p)));
   } else {
     console.error(`[scheduled] unknown cron expression: ${event.cron} — no action taken`);
   }
