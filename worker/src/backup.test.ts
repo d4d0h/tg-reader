@@ -213,17 +213,17 @@ describe('uploadGzipMultipartBackup', () => {
 });
 
 describe('streamMessages', () => {
-  it('uses batchSize 5000 by default and paginates with keyset id > lastId', async () => {
-    expect(BACKUP_BATCH_SIZE).toBe(5000);
+  it('uses batchSize 2000 by default and paginates with keyset id > lastId', async () => {
+    expect(BACKUP_BATCH_SIZE).toBe(2000);
 
     const calls: unknown[][] = [];
     const fakeSql = vi.fn(async (_query: string, params: unknown[]) => {
       calls.push(params);
       if (params[0] === 0) {
-        return Array.from({ length: 5000 }, (_, i) => ({ id: i + 1, text: `m${i + 1}` }));
+        return Array.from({ length: 2000 }, (_, i) => ({ id: i + 1, text: `m${i + 1}` }));
       }
-      if (params[0] === 5000) {
-        return [{ id: 5001, text: 'last' }];
+      if (params[0] === 2000) {
+        return [{ id: 2001, text: 'last' }];
       }
       return [];
     }) as unknown as NeonQueryFunction<false, false>;
@@ -233,10 +233,10 @@ describe('streamMessages', () => {
       out.push(line);
     }
 
-    expect(out).toHaveLength(5001);
+    expect(out).toHaveLength(2001);
     expect(calls).toEqual([
-      [0, 5000],
-      [5000, 5000],
+      [0, 2000],
+      [2000, 2000],
     ]);
   });
 });

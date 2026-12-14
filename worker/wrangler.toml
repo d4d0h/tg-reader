@@ -13,6 +13,9 @@ invocation_logs = true
 [placement]
 mode = "smart"
 
+[limits]
+cpu_ms = 300000
+
 [[r2_buckets]]
 binding = "BACKUP_BUCKET"
 bucket_name = "tg-reader-backup"
