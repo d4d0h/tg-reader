@@ -26,6 +26,8 @@ export interface BufferStoreDeps {
   deadLetter: (batch: Message[], reason: string) => Promise<boolean>;
   /** Called after every buffer mutation worth surviving a crash. */
   onPersist?: () => void | Promise<void>;
+  /** Optional immediate persist hook awaited at the end of flush() (defaults to onPersist). */
+  onPersistFlush?: () => void | Promise<void>;
   maxBuffer?: number;
   maxFlushFailures?: number;
   batchSize?: number;
@@ -81,7 +83,7 @@ export function createBufferStore(deps: BufferStoreDeps) {
     } finally {
       flushing = false;
       flushingBatchLen = 0;
-      await deps.onPersist?.();
+      await (deps.onPersistFlush ?? deps.onPersist)?.();
     }
   }
 

@@ -166,4 +166,17 @@ describe('restore (#103)', () => {
     expect(store.pending()).toBe(2);
     expect(store.snapshot()[0]!.text).toBe('from-disk');
   });
+
+  it('uses onPersistFlush at the end of flush() when provided', async () => {
+    const onPersistFlush = vi.fn().mockResolvedValue(undefined);
+    const { store, post, onPersist } = setup({ onPersistFlush });
+    post.mockResolvedValue(true);
+    await store.enqueue(msg('1', 'a'), true);
+    expect(onPersist).toHaveBeenCalledTimes(1);
+    expect(onPersistFlush).not.toHaveBeenCalled();
+
+    await store.flush();
+    expect(onPersist).toHaveBeenCalledTimes(1);
+    expect(onPersistFlush).toHaveBeenCalledTimes(1);
+  });
 });

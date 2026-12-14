@@ -12,6 +12,7 @@ import type { Message } from './types';
 import { requireEnv, resolveSenderId, resolveMediaType, resolveMessageType, sleep } from './utils';
 import { createPtsStateIo } from './state-io';
 import { createBufferStore } from './buffer-store';
+import { createCoalescingPersister } from './buffer-persister';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -69,12 +70,21 @@ function isFloodWait(errMsg: string): boolean {
 // ---------------------------------------------------------------------------
 
 let syncConfig: SyncConfig = { sync_mode: 'all', chatOverrides: [] };
+let lastConfigVersion: string | null = null;
+let lastConfigFetchedAt = 0;
+const CONFIG_FALLBACK_MS = 6 * 60 * 60 * 1000; // 6h safety fallback even if config_version unchanged
 
-async function fetchSyncConfig(): Promise<SyncConfig> {
+interface FetchSyncConfigResult {
+  config: SyncConfig;
+  configVersion: string | null;
+  versionMismatch: boolean;
+}
+
+async function fetchSyncConfig(): Promise<FetchSyncConfigResult> {
   const headers = { 'X-Ingest-Token': INGEST_TOKEN, 'X-Account-ID': ACCOUNT_ID };
   const [globalRes, chatsRes] = await Promise.all([
-    fetch(`${WORKER_URL}/config`, { headers }),
-    fetch(`${WORKER_URL}/chats/config`, { headers }),
+    fetch(`${WORKER_URL}/config`, { headers, signal: AbortSignal.timeout(15_000) }),
+    fetch(`${WORKER_URL}/chats/config`, { headers, signal: AbortSignal.timeout(15_000) }),
   ]);
 
   if (!globalRes.ok) {
@@ -84,10 +94,18 @@ async function fetchSyncConfig(): Promise<SyncConfig> {
     throw new Error(`GET /chats/config failed: HTTP ${chatsRes.status}`);
   }
 
+  const globalVer = globalRes.headers.get('X-Config-Version');
+  const chatsVer = chatsRes.headers.get('X-Config-Version');
+  // Only adopt a config version when both endpoints observed the exact same
+  // version — if a config write landed between the two fetches, retry on the
+  // next poll instead of pairing stale data with the newer version.
+  const versionMismatch = globalVer !== chatsVer;
+  const configVersion = !versionMismatch ? globalVer : null;
+
   const { sync_mode } = (await globalRes.json()) as { sync_mode: SyncConfig['sync_mode'] };
   const rawOverrides = (await chatsRes.json()) as ChatOverride[];
   const chatOverrides = rawOverrides.map(o => ({ ...o, tg_chat_id: normalizeChatId(o.tg_chat_id) }));
-  return { sync_mode, chatOverrides };
+  return { config: { sync_mode, chatOverrides }, configVersion, versionMismatch };
 }
 
 // GramJS returns bare numeric IDs from MTProto (e.g. "1234567890").
@@ -149,7 +167,8 @@ const bufferStore = createBufferStore({
     return res.ok;
   },
   deadLetter: deadLetterBatch,
-  onPersist: persistBuffer,
+  onPersist: schedulePersistBuffer,
+  onPersistFlush: persistBuffer,
   maxBuffer: MAX_BUFFER,
   maxFlushFailures: MAX_FLUSH_FAILURES,
 });
@@ -328,9 +347,9 @@ async function loadPtsState(): Promise<PtsState | null> {
   return null; // missing = first boot, no baseline yet
 }
 
-async function savePtsState(state: PtsState): Promise<void> {
+async function savePtsState(state: PtsState, force = false): Promise<void> {
   try {
-    await stateIo.save(state);
+    await stateIo.saveIfChanged(state, force);
   } catch (err) {
     console.error('[pts] failed to save state:', err instanceof Error ? err.message : String(err));
   }
@@ -338,12 +357,12 @@ async function savePtsState(state: PtsState): Promise<void> {
 
 // H4 (#103): persist the undelivered buffer to disk so any non-graceful exit
 // (kill, OOM, crash) can restore it on the next boot instead of losing it.
-// Writes are SERIALIZED (callers fire them concurrently) and ATOMIC
-// (tmp + rename) — the wave-2 audit showed overlapping plain writes corrupt
-// the file and a torn file silently voids crash recovery.
-let bufferPersistChain: Promise<void> = Promise.resolve();
-function persistBuffer(): Promise<void> {
-  const write = async (): Promise<void> => {
+// Writes are SERIALIZED, ATOMIC (tmp + rename), and COALESCED during bursts
+// (250ms leading window) so a 100-message burst triggers at most 1 disk write
+// instead of 100 queued rewrites.
+const bufferPersister = createCoalescingPersister({
+  debounceMs: 250,
+  write: async () => {
     try {
       const tmp = `${BUFFER_FILE}.tmp`;
       await fs.promises.writeFile(tmp, JSON.stringify(bufferStore.snapshot()), 'utf-8');
@@ -351,9 +370,15 @@ function persistBuffer(): Promise<void> {
     } catch (err) {
       console.error('[buffer] failed to persist:', err instanceof Error ? err.message : String(err));
     }
-  };
-  bufferPersistChain = bufferPersistChain.then(write, write);
-  return bufferPersistChain;
+  },
+});
+
+function schedulePersistBuffer(): void {
+  bufferPersister.schedule();
+}
+
+function persistBuffer(): Promise<void> {
+  return bufferPersister.flush();
 }
 
 // H5 (#104): dead-letter records messages to disk with the reason, so a
@@ -577,7 +602,7 @@ async function persistPts(client: TelegramClient, force = false): Promise<void> 
     // messages) may have started while GetState was in flight, and saving
     // now would advance the baseline past the gap it is about to recover.
     if (blocked()) return;
-    await savePtsState({ pts: state.pts, qts: state.qts }); // L-5: persist both
+    await savePtsState({ pts: state.pts, qts: state.qts }, force); // L-5: persist both (skips write if unchanged unless forced)
   } catch {
     // ignore — state will be persisted on next tick
   }
@@ -931,6 +956,101 @@ async function pollActionsInner(client: TelegramClient): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Combined poll — outbox + pending actions + config version (lets Neon sleep)
+// ---------------------------------------------------------------------------
+
+interface PollResponse {
+  outbox: OutboxItem[];
+  actions: PendingAction[];
+  config_version: string | null;
+  config_changed: boolean;
+}
+
+let pollRunning = false;
+const LEGACY_CONFIG_REFRESH_MS = 5 * 60 * 1000;
+
+async function refreshSyncConfigIfNeeded(fallbackVersion: string | null): Promise<void> {
+  try {
+    const fetched = await fetchSyncConfig();
+    syncConfig = fetched.config;
+    if (!fetched.versionMismatch) {
+      lastConfigVersion = fetched.configVersion ?? fallbackVersion;
+      lastConfigFetchedAt = Date.now();
+    }
+    console.log(`[config] refreshed sync_mode=${syncConfig.sync_mode} overrides=${syncConfig.chatOverrides.length}`);
+  } catch (err) {
+    console.error(
+      '[config] refresh failed:',
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+}
+
+async function pollWorker(client: TelegramClient): Promise<void> {
+  if (pollRunning) {
+    console.warn('[poll] previous poll still running — skipping this tick');
+    return;
+  }
+  pollRunning = true;
+  try {
+    const qs = lastConfigVersion !== null
+      ? `?config_version=${encodeURIComponent(lastConfigVersion)}`
+      : '';
+    const res = await fetch(`${WORKER_URL}/poll${qs}`, {
+      headers: { 'X-Ingest-Token': INGEST_TOKEN, 'X-Account-ID': ACCOUNT_ID },
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    // Backward-compatible fallback if listener deploys before Worker has /poll.
+    if (res.status === 404) {
+      await pollOutbox(client);
+      await pollActions(client);
+      if (Date.now() - lastConfigFetchedAt >= LEGACY_CONFIG_REFRESH_MS) {
+        await refreshSyncConfigIfNeeded(null);
+      }
+      return;
+    }
+
+    if (!res.ok) {
+      console.error(`[poll] failed: HTTP ${res.status}`);
+      return;
+    }
+
+    const data = (await res.json()) as PollResponse;
+
+    // Dispatch already-claimed outbox & actions before any config refresh so
+    // a slow/failing config fetch never delays or strands claimed work.
+    if (data.outbox.length > 0) {
+      console.log(`[outbox] claimed ${data.outbox.length} item(s)`);
+      for (const item of data.outbox) {
+        await sendOutboxItem(client, item);
+      }
+    }
+
+    if (data.actions.length > 0) {
+      console.log(`[actions] processing ${data.actions.length} pending action(s)`);
+      for (const action of data.actions) {
+        await processAction(client, action);
+      }
+    }
+
+    // Refresh on version change, on first adoption after cold boot / upgrade
+    // (guarantees syncConfig matches the adopted version), or on 6h fallback.
+    if (
+      data.config_changed ||
+      (lastConfigVersion === null && data.config_version !== null) ||
+      Date.now() - lastConfigFetchedAt >= CONFIG_FALLBACK_MS
+    ) {
+      await refreshSyncConfigIfNeeded(data.config_version);
+    }
+  } catch (err) {
+    console.error('[poll] error:', err instanceof Error ? err.message : String(err));
+  } finally {
+    pollRunning = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 
@@ -989,7 +1109,10 @@ async function main(): Promise<void> {
 
   // 3. Fetch sync config from Worker
   try {
-    syncConfig = await fetchSyncConfig();
+    const fetched = await fetchSyncConfig();
+    syncConfig = fetched.config;
+    lastConfigVersion = fetched.configVersion;
+    lastConfigFetchedAt = Date.now();
     console.log(`[config] sync_mode=${syncConfig.sync_mode} overrides=${syncConfig.chatOverrides.length}`);
   } catch (err) {
     console.error(
@@ -1120,31 +1243,15 @@ async function main(): Promise<void> {
     await notifyDeleted(tg_chat_id, event.deletedIds);
   }, new DeletedMessage({}));
 
-  // Persist pts every minute so gap recovery stays fresh
+  // Persist pts every minute (skips disk write when pts/qts haven't changed)
   const ptsInterval = setInterval(() => {
     void persistPts(client);
   }, 60_000);
 
-  // Refresh sync config every 5 minutes
-  const configInterval = setInterval(() => {
-    fetchSyncConfig()
-      .then(cfg => {
-        syncConfig = cfg;
-        console.log(`[config] refreshed sync_mode=${cfg.sync_mode} overrides=${cfg.chatOverrides.length}`);
-      })
-      .catch(err =>
-        console.error(
-          '[config] refresh failed:',
-          err instanceof Error ? err.message : String(err),
-        ),
-      );
-  }, 5 * 60 * 1000);
-
-  // Poll outbox (pending/scheduled) every 30 seconds
-  const outboxInterval = setInterval(() => { void pollOutbox(client); }, 30_000);
-
-  // Poll pending actions (edit/delete/forward) every 30 seconds
-  const actionsInterval = setInterval(() => { void pollActions(client); }, 30_000);
+  // Combined 30s poll (outbox + actions + config version); Worker skips Neon
+  // when idle so Neon can scale to zero. Config refreshes only on version
+  // change (or 6h safety fallback).
+  const pollInterval = setInterval(() => { void pollWorker(client); }, 30_000);
 
   // Watchdog: probe Telegram every 5 min. If the response is stale for >20 min,
   // force exit so Fly restarts the machine. Guards against a zombie state where
@@ -1185,9 +1292,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     if (flushTimer) clearTimeout(flushTimer);
     clearInterval(ptsInterval);
-    clearInterval(configInterval);
-    clearInterval(outboxInterval);
-    clearInterval(actionsInterval);
+    clearInterval(pollInterval);
     clearInterval(watchdogInterval);
     // Drain entire buffer (flushBuffer only takes 100 at a time), with a 25s
     // deadline — fly.toml sets kill_timeout=30 so Fly actually waits for this
