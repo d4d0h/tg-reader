@@ -3786,7 +3786,9 @@ async function fetch(request: Request, env: Env, ctx?: ExecutionContext): Promis
 // Scheduled handler (cron backup)
 // ---------------------------------------------------------------------------
 
-export const BACKUP_BATCH_SIZE = 5000;
+// Kept at 2000 so a batch of 4 KB messages stays well under Workers' 128 MB
+// isolate memory limit alongside the 10 MiB multipart buffer and gzip stream.
+export const BACKUP_BATCH_SIZE = 2000;
 export const BACKUP_PART_SIZE = 10 * 1024 * 1024; // 10 MiB uniform R2 multipart part size
 
 export async function* streamMessages(

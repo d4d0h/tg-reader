@@ -1018,19 +1018,21 @@ async function pollWorker(client: TelegramClient): Promise<void> {
 
     const data = (await res.json()) as PollResponse;
 
-    // Dispatch already-claimed outbox & actions before any config refresh so
-    // a slow/failing config fetch never delays or strands claimed work.
-    if (data.outbox.length > 0) {
-      console.log(`[outbox] claimed ${data.outbox.length} item(s)`);
-      for (const item of data.outbox) {
-        await sendOutboxItem(client, item);
-      }
-    }
-
+    // Dispatch already-claimed work before any config refresh so a slow/failing
+    // config fetch never delays or strands claimed work. Run fast single-RPC
+    // actions before outbox sends so a multi-minute mass send (or FLOOD_WAIT
+    // exit mid-batch) cannot stall claimed actions past the 300s park timeout.
     if (data.actions.length > 0) {
       console.log(`[actions] processing ${data.actions.length} pending action(s)`);
       for (const action of data.actions) {
         await processAction(client, action);
+      }
+    }
+
+    if (data.outbox.length > 0) {
+      console.log(`[outbox] claimed ${data.outbox.length} item(s)`);
+      for (const item of data.outbox) {
+        await sendOutboxItem(client, item);
       }
     }
 
