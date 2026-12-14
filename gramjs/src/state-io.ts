@@ -22,6 +22,8 @@ export type LoadResult =
 export type FsLike = typeof defaultFs;
 
 export function createPtsStateIo(path: string, fsModule: FsLike = defaultFs) {
+  let lastPersisted: PtsState | null = null;
+
   async function load(): Promise<LoadResult> {
     let raw: string;
     try {
@@ -40,10 +42,12 @@ export function createPtsStateIo(path: string, fsModule: FsLike = defaultFs) {
       if (typeof data.pts !== 'number' || !Number.isFinite(data.pts) || data.pts <= 0) {
         return { kind: 'corrupt' };
       }
-      return {
-        kind: 'ok',
-        state: { pts: data.pts, qts: typeof data.qts === 'number' ? data.qts : 0 },
+      const state: PtsState = {
+        pts: data.pts,
+        qts: typeof data.qts === 'number' ? data.qts : 0,
       };
+      lastPersisted = { ...state };
+      return { kind: 'ok', state };
     } catch {
       return { kind: 'corrupt' };
     }
@@ -55,7 +59,27 @@ export function createPtsStateIo(path: string, fsModule: FsLike = defaultFs) {
     const tmp = `${path}.${randomBytes(6).toString('hex')}.tmp`;
     await fsModule.promises.writeFile(tmp, JSON.stringify(state), 'utf-8');
     await fsModule.promises.rename(tmp, path);
+    lastPersisted = { pts: state.pts, qts: state.qts };
   }
 
-  return { load, save };
+  /**
+   * Persist state only when pts or qts changed since the last load/save (or
+   * when `force` is true). Returns true if a disk write occurred, false if
+   * skipped. Leaves `lastPersisted` unchanged if the write fails so the next
+   * tick retries.
+   */
+  async function saveIfChanged(state: PtsState, force = false): Promise<boolean> {
+    if (
+      !force &&
+      lastPersisted !== null &&
+      lastPersisted.pts === state.pts &&
+      lastPersisted.qts === state.qts
+    ) {
+      return false;
+    }
+    await save(state);
+    return true;
+  }
+
+  return { load, save, saveIfChanged };
 }

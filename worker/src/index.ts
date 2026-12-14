@@ -4,6 +4,28 @@ import { MCP_TOOL_DEFINITIONS } from './mcp-tools';
 import { json, getSql, toISO, hashToken, parseJsonColumn, buildReadScopeClause, encodeCursor, decodeCursor, dedupeByLast } from './helpers';
 import { authenticate, authenticateMcp, timingSafeTokenEqual } from './auth';
 import { applyMigrations } from './migrations';
+import {
+  accountStateKey,
+  buildNextAccountState,
+  bumpConfigVersion,
+  casPutJson,
+  combineConfigVersion,
+  computeActionsHint,
+  computeJobsHint,
+  computeOutboxHint,
+  etagMatchesVersion,
+  getCombinedConfigVersion,
+  markActionsDirty,
+  markJobsDirty,
+  markOutboxWork,
+  readAccountState,
+  readGlobalConfigState,
+  readJobsState,
+  saveJobsStateCas,
+  shouldCheckActions,
+  shouldCheckJobs,
+  shouldCheckOutbox,
+} from './idle-gate';
 
 // Worker bindings/secrets that observer-job model_config.api_key_ref must never reference.
 const RESERVED_ENV_KEYS = new Set([
@@ -1007,7 +1029,19 @@ async function handleStats(_request: Request, env: Env, accountId: string): Prom
 }
 
 
-async function handleGetConfig(_request: Request, env: Env, accountId: string): Promise<Response> {
+const CONFIG_CACHE_HEADERS = {
+  'Cache-Control': 'private, no-cache',
+  'Vary': 'X-Account-ID, X-Ingest-Token',
+};
+
+export async function handleGetConfig(request: Request, env: Env, accountId: string): Promise<Response> {
+  const configVersion = await getCombinedConfigVersion(env.BACKUP_BUCKET, accountId);
+  if (configVersion !== null && etagMatchesVersion(request.headers.get('If-None-Match'), configVersion)) {
+    return new Response(null, {
+      status: 304,
+      headers: { ...CORS_HEADERS, ...CONFIG_CACHE_HEADERS, ETag: `"${configVersion}"`, 'X-Config-Version': configVersion },
+    });
+  }
   const sql = getSql(env);
   try {
     const rows = await sql(
@@ -1022,11 +1056,14 @@ async function handleGetConfig(_request: Request, env: Env, accountId: string): 
     for (const r of rows) {
       if (!(r.key in cfg)) cfg[r.key] = r.value;
     }
+    const extraHeaders: Record<string, string> = configVersion !== null
+      ? { ...CONFIG_CACHE_HEADERS, ETag: `"${configVersion}"`, 'X-Config-Version': configVersion }
+      : { ...CONFIG_CACHE_HEADERS };
     return json({
       sync_mode: cfg['sync_mode'] ?? 'all',
       mass_send_max_recipients: parseInt(cfg['mass_send_max_recipients'] ?? '25', 10),
       mass_send_contacts_only: (cfg['mass_send_contacts_only'] ?? '1') !== '0',
-    });
+    }, 200, extraHeaders);
   } catch (err) {
     console.error('[GET /config] DB error', err);
     return json({ ok: false, error: 'DB error' }, 500);
@@ -1072,6 +1109,7 @@ async function handlePostConfig(request: Request, env: Env, accountId: string): 
         [accountId, key, value],
       );
     }
+    await bumpConfigVersion(env.BACKUP_BUCKET, accountId);
     return json({ ok: true });
   } catch (err) {
     console.error('[POST /config] DB error', err);
@@ -1079,14 +1117,24 @@ async function handlePostConfig(request: Request, env: Env, accountId: string): 
   }
 }
 
-async function handleGetChatsConfig(_request: Request, env: Env, accountId: string): Promise<Response> {
+export async function handleGetChatsConfig(request: Request, env: Env, accountId: string): Promise<Response> {
+  const configVersion = await getCombinedConfigVersion(env.BACKUP_BUCKET, accountId);
+  if (configVersion !== null && etagMatchesVersion(request.headers.get('If-None-Match'), configVersion)) {
+    return new Response(null, {
+      status: 304,
+      headers: { ...CORS_HEADERS, ...CONFIG_CACHE_HEADERS, ETag: `"${configVersion}"`, 'X-Config-Version': configVersion },
+    });
+  }
   const sql = getSql(env);
   try {
     const rows = await sql(
       `SELECT tg_chat_id, chat_name, sync, label, updated_at FROM chat_config WHERE account_id = $1 ORDER BY updated_at DESC`,
       [accountId],
     );
-    return json(rows);
+    const extraHeaders: Record<string, string> = configVersion !== null
+      ? { ...CONFIG_CACHE_HEADERS, ETag: `"${configVersion}"`, 'X-Config-Version': configVersion }
+      : { ...CONFIG_CACHE_HEADERS };
+    return json(rows, 200, extraHeaders);
   } catch (err) {
     console.error('[GET /chats/config] DB error', err);
     return json({ ok: false, error: 'DB error' }, 500);
@@ -1119,6 +1167,7 @@ async function handlePostChatsConfig(request: Request, env: Env, accountId: stri
          updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT`,
       [accountId, b.tg_chat_id, b.chat_name ?? null, syncVal, labelVal],
     );
+    await bumpConfigVersion(env.BACKUP_BUCKET, accountId);
     return json({ ok: true });
   } catch (err) {
     console.error('[POST /chats/config] DB error', err);
@@ -1133,6 +1182,7 @@ async function handleDeleteChatsConfig(tgChatId: string, env: Env, accountId: st
       `DELETE FROM chat_config WHERE account_id = $1 AND tg_chat_id = $2`,
       [accountId, tgChatId],
     );
+    await bumpConfigVersion(env.BACKUP_BUCKET, accountId);
     return json({ ok: true });
   } catch (err) {
     console.error('[DELETE /chats/config] DB error', err);
@@ -1410,6 +1460,12 @@ async function handlePostOutbox(request: Request, env: Env, accountId: string): 
       );
     }
 
+    if (requestedStatus === 'pending' || requestedStatus === 'sending') {
+      await markOutboxWork(env.BACKUP_BUCKET, accountId, requestedStatus === 'pending' ? scheduledAt : null, now);
+    } else if (requestedStatus === 'scheduled') {
+      await markOutboxWork(env.BACKUP_BUCKET, accountId, scheduledAt, now);
+    }
+
     console.log(`[POST /outbox] account=${accountId} id=${outboxId} status=${requestedStatus} mass=${isMass} recipients=${recipients?.length ?? 0}`);
     return json({ id: outboxId, status: requestedStatus });
   } catch (err) {
@@ -1444,116 +1500,149 @@ async function handleGetOutbox(request: Request, env: Env, accountId: string): P
   }
 }
 
+// Atomically resolves stuck 'sending' items (>5 min) and claims up to 10 due
+// outbox items (with pending mass-send recipients). Shared by GET /outbox/due
+// and GET /poll.
+async function claimDueOutbox(
+  sql: NeonQueryFunction<false, false>,
+  accountId: string,
+  now: number,
+): Promise<OutboxItem[]> {
+  // Single atomic CTE: resolve stuck 'sending' items (>5 min), then claim due items.
+  // W3 (#107): a stuck item WITH a recorded sent_message_id was delivered —
+  // finalize it as 'sent' (never re-send). WITHOUT one, park it in
+  // 'needs_review' instead of blindly retrying: the send may or may not have
+  // gone out, and a duplicate would go to a real person from the owner's
+  // account. The operator resolves parked items via the ack endpoint:
+  // a terminal status closes the item; status 'pending' requeues it
+  // (single sends only without a recorded delivery id; mass sends requeue
+  // safely because re-claiming re-sends only recipients still 'pending').
+  const rows = await sql(
+    `WITH finalize_delivered AS (
+       UPDATE outbox
+       SET status = 'sent', updated_at = $1
+       WHERE account_id = $2
+         AND status = 'sending'
+         AND updated_at < $1 - 300
+         AND tg_chat_id IS NOT NULL
+         AND sent_message_id IS NOT NULL
+       RETURNING id
+     ),
+     finalize_mass AS (
+       -- W3 audit: a mass send whose recipients are ALL terminal (each with
+       -- its own delivered/failed record) is fully reconciled — finalize it
+       -- instead of parking a verifiably-delivered batch.
+       UPDATE outbox o
+       SET status = CASE
+             WHEN NOT EXISTS (SELECT 1 FROM outbox_recipients r WHERE r.outbox_id = o.id AND r.status = 'sent') THEN 'failed'
+             WHEN NOT EXISTS (SELECT 1 FROM outbox_recipients r WHERE r.outbox_id = o.id AND r.status = 'failed') THEN 'sent'
+             ELSE 'partial'
+           END,
+           updated_at = $1
+       WHERE o.account_id = $2
+         AND o.status = 'sending'
+         AND o.updated_at < $1 - 300
+         AND o.tg_chat_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM outbox_recipients r WHERE r.outbox_id = o.id AND r.status = 'pending')
+       RETURNING o.id
+     ),
+     park_unconfirmed AS (
+       UPDATE outbox
+       SET status = 'needs_review', updated_at = $1,
+           error = COALESCE(error, 'stuck in sending >5min with no confirmed delivery — parked, never auto-retried; delivery may have partially or fully happened, check recipient records before re-sending (requeue via ack status=pending re-sends only undelivered recipients)')
+       WHERE account_id = $2
+         AND status = 'sending'
+         AND updated_at < $1 - 300
+         AND id NOT IN (SELECT id FROM finalize_delivered)
+         AND id NOT IN (SELECT id FROM finalize_mass)
+       RETURNING id
+     ),
+     claimed AS (
+       UPDATE outbox
+       SET status = 'sending', updated_at = $1
+       WHERE id IN (
+         SELECT id FROM outbox
+         WHERE account_id = $2
+           AND (
+             (status = 'pending' AND (scheduled_at IS NULL OR scheduled_at <= $1))
+             OR (status = 'scheduled' AND scheduled_at <= $1)
+           )
+         ORDER BY id
+         LIMIT 10
+         FOR UPDATE SKIP LOCKED
+       )
+       -- W3 audit: the status re-test on the OUTER update is what makes this
+       -- a claim — under READ COMMITTED a concurrent statement's inner
+       -- SELECT snapshots before our flip to 'sending', and without this
+       -- re-test EvalPlanQual re-claims the same row (probe-proven
+       -- double-claim; SKIP LOCKED alone also fixes it, both are kept).
+       AND status IN ('pending', 'scheduled')
+       RETURNING id, tg_chat_id, reply_to_message_id, text, scheduled_at, sent_at, created_at, updated_at
+     )
+     SELECT c.*, 'sending' AS status FROM claimed c`,
+    [now, accountId],
+  ) as Array<OutboxItem>;
+
+  if (rows.length === 0) return [];
+
+  // Fetch recipients for mass sends
+  const massIds = rows.filter(r => r.tg_chat_id === null).map(r => r.id);
+  const recipientMap: Map<number, OutboxRecipient[]> = new Map();
+  if (massIds.length > 0) {
+    const recpRows = await sql(
+      `SELECT id, outbox_id, tg_chat_id, first_name, username, last_name, status, sent_at, error
+       FROM outbox_recipients
+       WHERE outbox_id = ANY($1::bigint[]) AND status = 'pending'`,
+      [massIds],
+    ) as Array<OutboxRecipient & { outbox_id: number }>;
+    for (const r of recpRows) {
+      if (!recipientMap.has(r.outbox_id)) recipientMap.set(r.outbox_id, []);
+      recipientMap.get(r.outbox_id)!.push(r);
+    }
+  }
+
+  return rows.map(r => ({
+    ...r,
+    recipients: recipientMap.get(r.id) ?? undefined,
+  }));
+}
+
 // GET /outbox/due — atomically claims pending/due-scheduled items for GramJS to process.
-// Uses a single CTE statement (atomic in PostgreSQL) to reset stuck + claim due items.
+// Skips Neon completely when the R2 idle gate says no outbox work is due.
 export async function handleGetOutboxDue(_request: Request, env: Env, accountId: string): Promise<Response> {
   const now = Math.floor(Date.now() / 1000);
+  const acctRead = await readAccountState(env.BACKUP_BUCKET, accountId);
+  if (acctRead !== null && !shouldCheckOutbox(acctRead.data, now)) {
+    return json([]);
+  }
+
   const sql = getSql(env);
+  let items: OutboxItem[];
   try {
-    // Single atomic CTE: resolve stuck 'sending' items (>5 min), then claim due items.
-    // W3 (#107): a stuck item WITH a recorded sent_message_id was delivered —
-    // finalize it as 'sent' (never re-send). WITHOUT one, park it in
-    // 'needs_review' instead of blindly retrying: the send may or may not have
-    // gone out, and a duplicate would go to a real person from the owner's
-    // account. The operator resolves parked items via the ack endpoint:
-    // a terminal status closes the item; status 'pending' requeues it
-    // (single sends only without a recorded delivery id; mass sends requeue
-    // safely because re-claiming re-sends only recipients still 'pending').
-    const rows = await sql(
-      `WITH finalize_delivered AS (
-         UPDATE outbox
-         SET status = 'sent', updated_at = $1
-         WHERE account_id = $2
-           AND status = 'sending'
-           AND updated_at < $1 - 300
-           AND tg_chat_id IS NOT NULL
-           AND sent_message_id IS NOT NULL
-         RETURNING id
-       ),
-       finalize_mass AS (
-         -- W3 audit: a mass send whose recipients are ALL terminal (each with
-         -- its own delivered/failed record) is fully reconciled — finalize it
-         -- instead of parking a verifiably-delivered batch.
-         UPDATE outbox o
-         SET status = CASE
-               WHEN NOT EXISTS (SELECT 1 FROM outbox_recipients r WHERE r.outbox_id = o.id AND r.status = 'sent') THEN 'failed'
-               WHEN NOT EXISTS (SELECT 1 FROM outbox_recipients r WHERE r.outbox_id = o.id AND r.status = 'failed') THEN 'sent'
-               ELSE 'partial'
-             END,
-             updated_at = $1
-         WHERE o.account_id = $2
-           AND o.status = 'sending'
-           AND o.updated_at < $1 - 300
-           AND o.tg_chat_id IS NULL
-           AND NOT EXISTS (SELECT 1 FROM outbox_recipients r WHERE r.outbox_id = o.id AND r.status = 'pending')
-         RETURNING o.id
-       ),
-       park_unconfirmed AS (
-         UPDATE outbox
-         SET status = 'needs_review', updated_at = $1,
-             error = COALESCE(error, 'stuck in sending >5min with no confirmed delivery — parked, never auto-retried; delivery may have partially or fully happened, check recipient records before re-sending (requeue via ack status=pending re-sends only undelivered recipients)')
-         WHERE account_id = $2
-           AND status = 'sending'
-           AND updated_at < $1 - 300
-           AND id NOT IN (SELECT id FROM finalize_delivered)
-           AND id NOT IN (SELECT id FROM finalize_mass)
-         RETURNING id
-       ),
-       claimed AS (
-         UPDATE outbox
-         SET status = 'sending', updated_at = $1
-         WHERE id IN (
-           SELECT id FROM outbox
-           WHERE account_id = $2
-             AND (
-               (status = 'pending' AND (scheduled_at IS NULL OR scheduled_at <= $1))
-               OR (status = 'scheduled' AND scheduled_at <= $1)
-             )
-           ORDER BY id
-           LIMIT 10
-           FOR UPDATE SKIP LOCKED
-         )
-         -- W3 audit: the status re-test on the OUTER update is what makes this
-         -- a claim — under READ COMMITTED a concurrent statement's inner
-         -- SELECT snapshots before our flip to 'sending', and without this
-         -- re-test EvalPlanQual re-claims the same row (probe-proven
-         -- double-claim; SKIP LOCKED alone also fixes it, both are kept).
-         AND status IN ('pending', 'scheduled')
-         RETURNING id, tg_chat_id, reply_to_message_id, text, scheduled_at, sent_at, created_at, updated_at
-       )
-       SELECT c.*, 'sending' AS status FROM claimed c`,
-      [now, accountId],
-    ) as Array<OutboxItem>;
-
-    if (rows.length === 0) return json([]);
-
-    // Fetch recipients for mass sends
-    const massIds = rows.filter(r => r.tg_chat_id === null).map(r => r.id);
-    let recipientMap: Map<number, OutboxRecipient[]> = new Map();
-    if (massIds.length > 0) {
-      const recpRows = await sql(
-        `SELECT id, outbox_id, tg_chat_id, first_name, username, last_name, status, sent_at, error
-         FROM outbox_recipients
-         WHERE outbox_id = ANY($1::bigint[]) AND status = 'pending'`,
-        [massIds],
-      ) as Array<OutboxRecipient & { outbox_id: number }>;
-      for (const r of recpRows) {
-        if (!recipientMap.has(r.outbox_id)) recipientMap.set(r.outbox_id, []);
-        recipientMap.get(r.outbox_id)!.push(r);
-      }
-    }
-
-    const items = rows.map(r => ({
-      ...r,
-      recipients: recipientMap.get(r.id) ?? undefined,
-    }));
-
-    console.log(`[GET /outbox/due] account=${accountId} claimed=${rows.length}`);
-    return json(items);
+    items = await claimDueOutbox(sql, accountId, now);
   } catch (err) {
     console.error('[GET /outbox/due] DB error', err);
     return json({ ok: false, error: 'DB error' }, 500);
   }
+
+  // Best-effort idle-gate refresh: never discard already-claimed rows if the
+  // hint query or R2 write fails (failing open leaves the gate dirty).
+  if (acctRead !== null) {
+    try {
+      const hint = await computeOutboxHint(sql, accountId, now);
+      const next = buildNextAccountState(acctRead.data, {
+        ...hint,
+        outboxCheckedAt: now,
+      });
+      await casPutJson(env.BACKUP_BUCKET, accountStateKey(accountId), next, acctRead.etag);
+    } catch (err) {
+      console.warn('[GET /outbox/due] idle-gate hint update failed:', err instanceof Error ? err.message : String(err));
+    }
+  }
+  if (items.length > 0) {
+    console.log(`[GET /outbox/due] account=${accountId} claimed=${items.length}`);
+  }
+  return json(items);
 }
 
 async function handlePatchOutbox(outboxId: number, request: Request, env: Env, accountId: string): Promise<Response> {
@@ -1620,6 +1709,7 @@ async function handleSendOutbox(outboxId: number, request: Request, env: Env, ac
       [newStatus, scheduledAt, Math.floor(Date.now() / 1000), accountId, outboxId],
     ) as Array<{ id: number }>;
     if (rows.length === 0) return json({ ok: false, error: 'draft not found or not in draft status' }, 404);
+    await markOutboxWork(env.BACKUP_BUCKET, accountId, scheduledAt, Math.floor(Date.now() / 1000));
     return json({ ok: true, status: newStatus });
   } catch (err) {
     console.error('[POST /outbox/:id/send] DB error', err);
@@ -1696,6 +1786,26 @@ export async function handleAckOutbox(outboxId: number, request: Request, env: E
       }
     }
 
+    if (status === 'pending') {
+      await markOutboxWork(env.BACKUP_BUCKET, accountId, null, now);
+    } else if (env.BACKUP_BUCKET) {
+      // Neon is already warm: refresh the idle hint right away so clearing the
+      // last in-flight claim lets Neon sleep immediately without waiting 5m.
+      try {
+        const acctRead = await readAccountState(env.BACKUP_BUCKET, accountId);
+        if (acctRead !== null) {
+          const hint = await computeOutboxHint(sql, accountId, now);
+          const next = buildNextAccountState(acctRead.data, {
+            ...hint,
+            outboxCheckedAt: now,
+          });
+          await casPutJson(env.BACKUP_BUCKET, accountStateKey(accountId), next, acctRead.etag);
+        }
+      } catch {
+        // Non-fatal — stuck-claim timer or fallback will self-heal
+      }
+    }
+
     console.log(`[POST /outbox/${outboxId}/ack] account=${accountId} status=${status}`);
     return json({ ok: true, status: rows[0]!.status });
   } catch (err) {
@@ -1742,6 +1852,7 @@ async function handlePostAction(request: Request, env: Env, accountId: string, a
         Math.floor(Date.now() / 1000),
       ],
     ) as Array<{ id: number }>;
+    await markActionsDirty(env.BACKUP_BUCKET, accountId);
     console.log(`[POST /actions/${action}] account=${accountId} id=${rows[0].id} chat=${b.tg_chat_id} msg=${b.tg_message_id}`);
     return json({ id: rows[0].id, action, status: 'pending' });
   } catch (err) {
@@ -1750,47 +1861,75 @@ async function handlePostAction(request: Request, env: Env, accountId: string, a
   }
 }
 
+async function claimPendingActions(
+  sql: NeonQueryFunction<false, false>,
+  accountId: string,
+  now: number,
+): Promise<Array<Record<string, unknown>>> {
+  // W3 (#109): claim-based handout. A single atomic CTE parks claims stuck
+  // >5 min ('needs_review' — a re-executed forward duplicates a message, so
+  // stuck claims are never auto-retried) and hands out pending rows by
+  // flipping them to 'sending' — two pollers can never receive the same row.
+  return await sql(
+    `WITH park_stuck AS (
+       UPDATE pending_actions
+       SET status = 'needs_review',
+           error = COALESCE(error, 'claim stuck >5min — parked, never auto-retried')
+       WHERE account_id = $1
+         AND status = 'sending'
+         AND claimed_at < $2 - 300
+       RETURNING id
+     ),
+     claimed AS (
+       UPDATE pending_actions
+       SET status = 'sending', claimed_at = $2
+       WHERE id IN (
+         SELECT id FROM pending_actions
+         WHERE account_id = $1 AND status = 'pending'
+         ORDER BY created_at ASC
+         LIMIT 10
+         FOR UPDATE SKIP LOCKED
+       )
+       -- W3 audit: outer status re-test — without it a concurrent claim
+       -- re-hands out the same row (READ COMMITTED + stale inner snapshot).
+       AND status = 'pending'
+       RETURNING id, action, tg_chat_id, tg_message_id, text, to_chat_id, created_at
+     )
+     SELECT * FROM claimed`,
+    [accountId, now],
+  ) as Array<Record<string, unknown>>;
+}
+
 export async function handleGetActionsPending(_request: Request, env: Env, accountId: string): Promise<Response> {
   const now = Math.floor(Date.now() / 1000);
+  const acctRead = await readAccountState(env.BACKUP_BUCKET, accountId);
+  if (acctRead !== null && !shouldCheckActions(acctRead.data, now)) {
+    return json([]);
+  }
+
   const sql = getSql(env);
+  let rows: Array<Record<string, unknown>>;
   try {
-    // W3 (#109): claim-based handout. A single atomic CTE parks claims stuck
-    // >5 min ('needs_review' — a re-executed forward duplicates a message, so
-    // stuck claims are never auto-retried) and hands out pending rows by
-    // flipping them to 'sending' — two pollers can never receive the same row.
-    const rows = await sql(
-      `WITH park_stuck AS (
-         UPDATE pending_actions
-         SET status = 'needs_review',
-             error = COALESCE(error, 'claim stuck >5min — parked, never auto-retried')
-         WHERE account_id = $1
-           AND status = 'sending'
-           AND claimed_at < $2 - 300
-         RETURNING id
-       ),
-       claimed AS (
-         UPDATE pending_actions
-         SET status = 'sending', claimed_at = $2
-         WHERE id IN (
-           SELECT id FROM pending_actions
-           WHERE account_id = $1 AND status = 'pending'
-           ORDER BY created_at ASC
-           LIMIT 10
-           FOR UPDATE SKIP LOCKED
-         )
-         -- W3 audit: outer status re-test — without it a concurrent claim
-         -- re-hands out the same row (READ COMMITTED + stale inner snapshot).
-         AND status = 'pending'
-         RETURNING id, action, tg_chat_id, tg_message_id, text, to_chat_id, created_at
-       )
-       SELECT * FROM claimed`,
-      [accountId, now],
-    );
-    return json(rows);
+    rows = await claimPendingActions(sql, accountId, now);
   } catch (err) {
     console.error('[GET /actions/pending] DB error', err);
     return json({ ok: false, error: 'DB error' }, 500);
   }
+
+  // Best-effort idle-gate refresh: never discard already-claimed actions.
+  if (acctRead !== null) {
+    try {
+      const hint = await computeActionsHint(sql, accountId);
+      const next = buildNextAccountState(acctRead.data, {
+        ...hint,
+        actionsCheckedAt: now,
+      });
+      await casPutJson(env.BACKUP_BUCKET, accountStateKey(accountId), next, acctRead.etag);
+    } catch (err) {
+      console.warn('[GET /actions/pending] idle-gate hint update failed:', err instanceof Error ? err.message : String(err));
+    }
+  }
+  return json(rows);
 }
 
 export async function handleAckAction(actionId: number, request: Request, env: Env, accountId: string): Promise<Response> {
@@ -1803,6 +1942,7 @@ export async function handleAckAction(actionId: number, request: Request, env: E
     return json({ ok: false, error: 'status must be done or failed' }, 400);
   }
 
+  const now = Math.floor(Date.now() / 1000);
   const sql = getSql(env);
   try {
     // W3 (#109): the ack respects the claim — terminal acks land only from
@@ -1817,6 +1957,21 @@ export async function handleAckAction(actionId: number, request: Request, env: E
     if (rows.length === 0) {
       return json({ ok: false, error: 'action not found or not claimed' }, 409);
     }
+    if (env.BACKUP_BUCKET) {
+      try {
+        const acctRead = await readAccountState(env.BACKUP_BUCKET, accountId);
+        if (acctRead !== null) {
+          const hint = await computeActionsHint(sql, accountId);
+          const next = buildNextAccountState(acctRead.data, {
+            ...hint,
+            actionsCheckedAt: now,
+          });
+          await casPutJson(env.BACKUP_BUCKET, accountStateKey(accountId), next, acctRead.etag);
+        }
+      } catch {
+        // Non-fatal — stuck-claim timer or fallback will self-heal
+      }
+    }
     console.log(`[POST /actions/${actionId}/ack] account=${accountId} status=${status}`);
     return json({ ok: true });
   } catch (err) {
@@ -1825,14 +1980,117 @@ export async function handleAckAction(actionId: number, request: Request, env: E
   }
 }
 
+// GET /poll — combined listener poll (outbox + actions + config version).
+// When idle (no dirty flags, no due timers, within safety fallback), returns
+// immediately from R2 state with ZERO Neon queries so Neon can scale to zero.
+export async function handlePoll(request: Request, env: Env, accountId: string): Promise<Response> {
+  const now = Math.floor(Date.now() / 1000);
+  const url = new URL(request.url);
+  const clientConfigVersion = url.searchParams.get('config_version');
+
+  const [acctRead, globRead] = await Promise.all([
+    readAccountState(env.BACKUP_BUCKET, accountId),
+    readGlobalConfigState(env.BACKUP_BUCKET),
+  ]);
+
+  const needOutbox = acctRead === null || shouldCheckOutbox(acctRead.data, now);
+  const needActions = acctRead === null || shouldCheckActions(acctRead.data, now);
+
+  if (!needOutbox && !needActions) {
+    const configVersion = globRead !== null ? combineConfigVersion(acctRead.data, globRead.data) : null;
+    const configChanged = Boolean(clientConfigVersion && configVersion && clientConfigVersion !== configVersion);
+    return json({
+      outbox: [],
+      actions: [],
+      config_version: configVersion,
+      config_changed: configChanged,
+    });
+  }
+
+  const sql = getSql(env);
+  let outbox: OutboxItem[] = [];
+  let actions: Array<Record<string, unknown>> = [];
+  const patch: Partial<import('./idle-gate').AccountState> = {};
+
+  if (needOutbox) {
+    try {
+      outbox = await claimDueOutbox(sql, accountId, now);
+    } catch (err) {
+      console.error('[GET /poll] outbox DB error', err);
+      return json({ ok: false, error: 'DB error' }, 500);
+    }
+    if (acctRead !== null) {
+      try {
+        const hint = await computeOutboxHint(sql, accountId, now);
+        patch.outboxDirty = hint.outboxDirty;
+        patch.outboxNextAt = hint.outboxNextAt;
+        patch.outboxCheckedAt = now;
+      } catch (err) {
+        console.warn('[GET /poll] outbox idle-gate hint failed:', err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  if (needActions) {
+    let actionsClaimedOk = false;
+    try {
+      actions = await claimPendingActions(sql, accountId, now);
+      actionsClaimedOk = true;
+    } catch (err) {
+      console.error('[GET /poll] actions DB error', err);
+      // If outbox rows were already claimed in this request, return 200 with
+      // them instead of 500 (which would strand claimed outbox items into
+      // needs_review). Actions remain unpatched so the next poll retries them.
+      if (outbox.length === 0) {
+        return json({ ok: false, error: 'DB error' }, 500);
+      }
+    }
+    if (actionsClaimedOk && acctRead !== null) {
+      try {
+        const hint = await computeActionsHint(sql, accountId);
+        patch.actionsDirty = hint.actionsDirty;
+        patch.actionsNextAt = hint.actionsNextAt;
+        patch.actionsCheckedAt = now;
+      } catch (err) {
+        console.warn('[GET /poll] actions idle-gate hint failed:', err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  let persistedState = acctRead?.data ?? null;
+  if (acctRead !== null && Object.keys(patch).length > 0) {
+    const candidate = buildNextAccountState(acctRead.data, patch);
+    const casOk = await casPutJson(env.BACKUP_BUCKET, accountStateKey(accountId), candidate, acctRead.etag);
+    if (casOk) {
+      persistedState = candidate;
+    }
+    // If cold boot (acctRead.data === null) and CAS failed, leave
+    // persistedState = null so we do not expose an unpersisted random UUID.
+  }
+
+  if (outbox.length > 0 || actions.length > 0) {
+    console.log(`[GET /poll] account=${accountId} outbox=${outbox.length} actions=${actions.length}`);
+  }
+
+  const configVersion = globRead !== null ? combineConfigVersion(persistedState, globRead.data) : null;
+  const configChanged = Boolean(clientConfigVersion && configVersion && clientConfigVersion !== configVersion);
+  return json({
+    outbox,
+    actions,
+    config_version: configVersion,
+    config_changed: configChanged,
+  });
+}
+
 // ---------------------------------------------------------------------------
 // MCP (Model Context Protocol) — Streamable HTTP transport, spec 2024-11-05
 // ---------------------------------------------------------------------------
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Content-Type, X-Ingest-Token, X-Account-ID, Authorization',
+  'Access-Control-Allow-Headers': 'Content-Type, X-Ingest-Token, X-Account-ID, Authorization, If-None-Match',
   'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+  'Access-Control-Expose-Headers': 'ETag, X-Config-Version',
 };
 
 function mcpJson(data: unknown, status = 200): Response {
@@ -2658,6 +2916,7 @@ export async function dispatchMcpTool(
         ],
       ) as Array<{ id: bigint }>;
       const result: Record<string, unknown> = { ok: true, job_id: rows[0].id.toString() };
+      await markJobsDirty(env.BACKUP_BUCKET);
       if (jobRawToken) {
         result.token = jobRawToken;
         result.token_note = 'Save this token now — it cannot be retrieved again.';
@@ -2695,6 +2954,7 @@ export async function dispatchMcpTool(
         { fullResults: true },
       ) as { rowCount?: number };
       if ((toggleResult.rowCount ?? 0) === 0) throw new Error(`Job "${args.name}" not found`);
+      await markJobsDirty(env.BACKUP_BUCKET);
       return { ok: true };
     }
 
@@ -2706,6 +2966,7 @@ export async function dispatchMcpTool(
         { fullResults: true },
       ) as { rowCount?: number };
       if ((deleteResult.rowCount ?? 0) === 0) throw new Error(`Job "${args.name}" not found`);
+      await markJobsDirty(env.BACKUP_BUCKET);
       return { ok: true };
     }
 
@@ -2731,6 +2992,7 @@ export async function dispatchMcpTool(
       if ('cooldown_secs' in args) { updates.push(`cooldown_secs = $${n}`); binds.push(args.cooldown_secs); n++; }
       if (updates.length === 0) throw new Error('No fields to update');
       await sql(`UPDATE jobs SET ${updates.join(', ')} WHERE account_id = $1 AND name = $2`, binds);
+      await markJobsDirty(env.BACKUP_BUCKET);
       return { ok: true };
     }
 
@@ -3097,6 +3359,11 @@ async function route(request: Request, env: Env, accountId: string): Promise<Res
   }
 
 
+  // Combined listener poll (outbox + actions + config version)
+  if (method === 'GET' && pathname === '/poll') {
+    return handlePoll(request, env, accountId);
+  }
+
   // Outbox
   if (method === 'POST' && pathname === '/outbox') {
     return handlePostOutbox(request, env, accountId);
@@ -3232,6 +3499,7 @@ async function route(request: Request, env: Env, accountId: string): Promise<Res
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
       [accountId, jobName, b.schedule ?? null, b.trigger_type ?? null, JSON.stringify(b.model_config), b.task_prompt, tokenId, b.cooldown_secs ?? 3600, now],
     ) as Array<{ id: bigint }>;
+    await markJobsDirty(env.BACKUP_BUCKET);
     return json({ ok: true, job_id: rows[0].id.toString(), token: rawToken, token_note: 'Save this token — it cannot be retrieved again.' });
   }
 
@@ -3372,6 +3640,7 @@ async function route(request: Request, env: Env, accountId: string): Promise<Res
       { fullResults: true },
     ) as { rowCount?: number };
     if ((result.rowCount ?? 0) === 0) return json({ ok: false, error: `Job "${jobName}" not found` }, 404);
+    await markJobsDirty(env.BACKUP_BUCKET);
     return json({ ok: true, enabled: !!enabled });
   }
 
@@ -3473,6 +3742,13 @@ async function fetch(request: Request, env: Env, ctx?: ExecutionContext): Promis
     return json({ ok: false, error: 'Invalid X-Account-ID' }, 400);
   }
 
+  // Non-MCP endpoints: verify INGEST_TOKEN BEFORE any Neon lookup so
+  // unauthenticated requests with non-numeric X-Account-ID can never wake Neon.
+  if (!isMcp) {
+    const authError = await authenticate(request, env);
+    if (authError) return authError;
+  }
+
   // If account_id is non-numeric (e.g. "d4d0ch"), resolve to numeric_id via contacts self-entry
   if (!/^\d+$/.test(accountId) && accountId !== 'primary') {
     const sql = getSql(env);
@@ -3481,7 +3757,9 @@ async function fetch(request: Request, env: Env, ctx?: ExecutionContext): Promis
         `SELECT account_id FROM contacts WHERE username = $1 AND account_id = tg_user_id LIMIT 1`,
         [accountId.toLowerCase()],
       ) as Array<{ account_id: string }>;
-      if (rows.length > 0) accountId = rows[0].account_id;
+      if (rows.length > 0 && isValidAccountId(rows[0].account_id)) {
+        accountId = rows[0].account_id;
+      }
     } catch {
       // Non-fatal — proceed with original value
     }
@@ -3501,10 +3779,6 @@ async function fetch(request: Request, env: Env, ctx?: ExecutionContext): Promis
     return handleMcp(request, env, accountId, authResult.ctx, waitUntil);
   }
 
-  // Non-MCP endpoints: INGEST_TOKEN only
-  const authError = await authenticate(request, env);
-  if (authError) return authError;
-
   return route(request, env, accountId);
 }
 
@@ -3512,9 +3786,14 @@ async function fetch(request: Request, env: Env, ctx?: ExecutionContext): Promis
 // Scheduled handler (cron backup)
 // ---------------------------------------------------------------------------
 
-async function* streamMessages(sql: NeonQueryFunction<false, false>): AsyncGenerator<string> {
+export const BACKUP_BATCH_SIZE = 5000;
+export const BACKUP_PART_SIZE = 10 * 1024 * 1024; // 10 MiB uniform R2 multipart part size
+
+export async function* streamMessages(
+  sql: NeonQueryFunction<false, false>,
+  batchSize = BACKUP_BATCH_SIZE,
+): AsyncGenerator<string> {
   // W-12: use keyset pagination (WHERE id > lastId) instead of OFFSET.
-  const batchSize = 1000;
   let lastId = 0;
   while (true) {
     const rows = await sql(
@@ -3535,21 +3814,25 @@ async function* streamMessages(sql: NeonQueryFunction<false, false>): AsyncGener
   }
 }
 
-async function runBackup(env: Env, rethrow = false): Promise<{ ok: boolean; error: string }> {
-  const date = new Date().toISOString().slice(0, 10);
-  const key = `backup-${date}.ndjson`;
-  const sql = getSql(env);
+// Stream NDJSON lines through CompressionStream('gzip') into uniform-size R2
+// multipart parts. Pull-driven so backpressure is respected without deadlocks
+// or unbounded memory growth, and skips uploading when the source has 0 rows.
+export async function uploadGzipMultipartBackup(
+  bucket: R2Bucket,
+  key: string,
+  lines: AsyncIterable<string>,
+  partSize = BACKUP_PART_SIZE,
+): Promise<{ rowCount: number; parts: number; compressedBytes: number }> {
+  const iterator = lines[Symbol.asyncIterator]();
+  const first = await iterator.next();
+  if (first.done) {
+    return { rowCount: 0, parts: 0, compressedBytes: 0 };
+  }
 
-  // W4 (#113) root-cause fix: R2 put() rejects a ReadableStream without a
-  // known length ("Provided readable stream must have a known length") — the
-  // reason every nightly backup failed silently. A full dump is ~300MB, too
-  // big to buffer whole, so stream batches into R2 multipart parts. R2
-  // requires all non-trailing parts to be the SAME size: every full buffer
-  // flush uploads exactly FLUSH_AT bytes, and only the final flush is short.
   const encoder = new TextEncoder();
-  const FLUSH_AT = 10 * 1024 * 1024;
-  const buffer = new Uint8Array(FLUSH_AT);
+  const buffer = new Uint8Array(partSize);
   let bufferedBytes = 0;
+  let compressedBytes = 0;
   let rowCount = 0;
   const state: { upload: R2MultipartUpload | null } = { upload: null };
   const parts: R2UploadedPart[] = [];
@@ -3558,8 +3841,8 @@ async function runBackup(env: Env, rethrow = false): Promise<{ ok: boolean; erro
   const flushPart = async (): Promise<void> => {
     if (bufferedBytes === 0) return;
     if (!state.upload) {
-      state.upload = await env.BACKUP_BUCKET.createMultipartUpload(key, {
-        httpMetadata: { contentType: 'application/x-ndjson' },
+      state.upload = await bucket.createMultipartUpload(key, {
+        httpMetadata: { contentType: 'application/gzip' },
       });
     }
     const part = await state.upload.uploadPart(partNumber, buffer.subarray(0, bufferedBytes));
@@ -3569,36 +3852,100 @@ async function runBackup(env: Env, rethrow = false): Promise<{ ok: boolean; erro
   };
 
   const appendBytes = async (bytes: Uint8Array): Promise<void> => {
+    compressedBytes += bytes.byteLength;
     let offset = 0;
     while (offset < bytes.byteLength) {
-      const take = Math.min(FLUSH_AT - bufferedBytes, bytes.byteLength - offset);
+      const take = Math.min(partSize - bufferedBytes, bytes.byteLength - offset);
       buffer.set(bytes.subarray(offset, offset + take), bufferedBytes);
       bufferedBytes += take;
       offset += take;
-      if (bufferedBytes === FLUSH_AT) await flushPart();
+      if (bufferedBytes === partSize) await flushPart();
     }
   };
 
-  try {
-    for await (const line of streamMessages(sql)) {
-      // streamMessages() already appends '\n' per NDJSON record.
-      const bytes = encoder.encode(line);
-      await appendBytes(bytes);
-      rowCount++;
-    }
-    await flushPart(); // trailing short part (or skipped when empty)
+  // Coalesce small strings before encoding so CompressionStream receives
+  // ~256 KiB chunks instead of thousands of tiny single-line writes.
+  const CHUNK_TARGET_CHARS = 256 * 1024;
+  let pendingFirst: string | null = first.value;
 
-    if (!state.upload) {
-      // Nothing written at all (empty archive): skip.
+  const source = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      let chunk = '';
+      if (pendingFirst !== null) {
+        chunk += pendingFirst;
+        rowCount++;
+        pendingFirst = null;
+      }
+      while (chunk.length < CHUNK_TARGET_CHARS) {
+        const next = await iterator.next();
+        if (next.done) break;
+        chunk += next.value;
+        rowCount++;
+      }
+      if (chunk.length > 0) {
+        controller.enqueue(encoder.encode(chunk));
+      } else {
+        controller.close();
+      }
+    },
+    async cancel() {
+      await iterator.return?.();
+    },
+  });
+
+  const compressed = source.pipeThrough(new CompressionStream('gzip'));
+  const reader = compressed.getReader();
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        await appendBytes(value);
+      }
+    }
+    await flushPart(); // trailing short part
+
+    if (state.upload) {
+      await state.upload.complete(parts);
+      state.upload = null;
+    }
+    return { rowCount, parts: parts.length, compressedBytes };
+  } catch (err) {
+    await reader.cancel(err).catch(() => {});
+    await iterator.return?.().catch(() => {});
+    if (state.upload) await state.upload.abort().catch(() => {});
+    throw err;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function runBackup(env: Env, rethrow = false): Promise<{ ok: boolean; error: string }> {
+  const date = new Date().toISOString().slice(0, 10);
+  const key = `backup-${date}.ndjson.gz`;
+  const sql = getSql(env);
+
+  try {
+    // W4 (#113): R2 put() rejects unknown-length ReadableStreams, and R2
+    // multipart requires all non-trailing parts to be the exact same size
+    // (10 MiB). Stream NDJSON through gzip into fixed 10 MiB parts.
+    const { rowCount, parts, compressedBytes } = await uploadGzipMultipartBackup(
+      env.BACKUP_BUCKET,
+      key,
+      streamMessages(sql, BACKUP_BATCH_SIZE),
+      BACKUP_PART_SIZE,
+    );
+
+    if (rowCount === 0) {
       console.log(`[backup] no rows to back up — key=${key} skipped`);
     } else {
-      await state.upload.complete(parts);
-      state.upload = null; // upload is finalized; do not abort if post-upload pruning throws
-      console.log(`[backup] uploaded key=${key} rows=${rowCount} parts=${parts.length}`);
+      console.log(`[backup] uploaded key=${key} rows=${rowCount} parts=${parts} bytes=${compressedBytes}`);
     }
 
     // 30-day R2 backup object expiry is enforced by the tg-reader-backup
-    // bucket lifecycle rule ("Expire daily backups after 30 days", prefix "backup-").
+    // bucket lifecycle rule ("Expire daily backups after 30 days", prefix "backup-"),
+    // which matches both legacy .ndjson and .ndjson.gz keys.
     // Prune old audit_log rows per configured retention policy.
     const now = Math.floor(Date.now() / 1000);
     const retentionRows = await sql(
@@ -3610,7 +3957,6 @@ async function runBackup(env: Env, rethrow = false): Promise<{ ok: boolean; erro
       console.log(`[backup] pruned audit_log older than ${days} days`);
     }
   } catch (err) {
-    if (state.upload) await state.upload.abort().catch(() => {});
     console.error('[backup] failed', err);
     if (rethrow) throw err;
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -4077,8 +4423,13 @@ async function runAgentLoop(
   }
 }
 
-async function runJobs(env: Env, waitUntil?: (p: Promise<unknown>) => void): Promise<void> {
+export async function runJobs(env: Env, waitUntil?: (p: Promise<unknown>) => void): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
+  const jobsRead = await readJobsState(env.BACKUP_BUCKET);
+  if (jobsRead !== null && !shouldCheckJobs(jobsRead.data, now)) {
+    return;
+  }
+
   let dueJobs: JobRow[];
   try {
     dueJobs = await getDueJobs(env, now);
@@ -4098,6 +4449,26 @@ async function runJobs(env: Env, waitUntil?: (p: Promise<unknown>) => void): Pro
       // Always advance last_run_at to enforce cooldown, even on failure.
       // Prevents a broken job from hammering the model API every 15 minutes.
       await markJobRun(job.id, now, env).catch(e => console.error(`[jobs] markJobRun failed for "${job.name}":`, e));
+    }
+  }
+
+  if (jobsRead !== null) {
+    try {
+      const afterNow = Math.floor(Date.now() / 1000);
+      const hint = await computeJobsHint(getSql(env));
+      await saveJobsStateCas(
+        env.BACKUP_BUCKET,
+        {
+          v: 1,
+          dirty: false,
+          hasEnabled: hint.hasEnabled,
+          nextDueAt: hint.nextDueAt,
+          checkedAt: afterNow,
+        },
+        jobsRead.etag,
+      );
+    } catch (err) {
+      console.warn('[jobs] failed to update idle-gate hint:', err instanceof Error ? err.message : String(err));
     }
   }
 }

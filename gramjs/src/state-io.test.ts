@@ -102,4 +102,65 @@ describe('createPtsStateIo', () => {
       expect(await io.load()).toEqual({ kind: 'corrupt' });
     }
   });
+
+  it('saveIfChanged skips rewriting state.json when pts and qts are unchanged', async () => {
+    let writes = 0;
+    const base = fakeFs({ '/data/state.json': JSON.stringify({ pts: 500, qts: 12 }) });
+    const countingFs = {
+      promises: {
+        readFile: base.promises.readFile,
+        async writeFile(p: string, data: string) {
+          writes++;
+          return base.promises.writeFile(p, data);
+        },
+        rename: base.promises.rename,
+      },
+    } as unknown as FsLike;
+
+    const io = createPtsStateIo('/data/state.json', countingFs);
+    expect(await io.load()).toEqual({ kind: 'ok', state: { pts: 500, qts: 12 } });
+
+    // Unchanged after load -> skip write
+    expect(await io.saveIfChanged({ pts: 500, qts: 12 })).toBe(false);
+    expect(writes).toBe(0);
+
+    // pts changed -> writes once
+    expect(await io.saveIfChanged({ pts: 501, qts: 12 })).toBe(true);
+    expect(writes).toBe(1);
+
+    // Unchanged after save -> skip write
+    expect(await io.saveIfChanged({ pts: 501, qts: 12 })).toBe(false);
+    expect(writes).toBe(1);
+
+    // qts changed -> writes once
+    expect(await io.saveIfChanged({ pts: 501, qts: 13 })).toBe(true);
+    expect(writes).toBe(2);
+
+    // force=true writes even when unchanged
+    expect(await io.saveIfChanged({ pts: 501, qts: 13 }, true)).toBe(true);
+    expect(writes).toBe(3);
+  });
+
+  it('saveIfChanged retries on the next call if a write fails', async () => {
+    let attempts = 0;
+    const base = fakeFs();
+    const flakyFs = {
+      promises: {
+        readFile: base.promises.readFile,
+        async writeFile(p: string, data: string) {
+          attempts++;
+          if (attempts === 1) throw new Error('EIO');
+          return base.promises.writeFile(p, data);
+        },
+        rename: base.promises.rename,
+      },
+    } as unknown as FsLike;
+
+    const io = createPtsStateIo('/data/state.json', flakyFs);
+    await expect(io.saveIfChanged({ pts: 10, qts: 1 })).rejects.toThrow('EIO');
+    // Cached state must NOT have advanced on failure, so retry actually writes
+    expect(await io.saveIfChanged({ pts: 10, qts: 1 })).toBe(true);
+    expect(attempts).toBe(2);
+    expect(await io.load()).toEqual({ kind: 'ok', state: { pts: 10, qts: 1 } });
+  });
 });
